@@ -1,7 +1,7 @@
 Liczba sekwencji na każdym etapie:
 
-| sonda wejściowa | 13573 |
-| sonda z trafieniem | 2008 |
+| sonda wejściowa | 2008 |
+| sonda z trafieniem | 1984 |
 | trafienia po filtrze | 1616 |
 | sondy po wyborze najlepszego | 1543 |
 | rozkład orientacji | 810 (+), 733(-) |
