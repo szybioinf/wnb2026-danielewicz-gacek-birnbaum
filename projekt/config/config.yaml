@@ -1,0 +1,64 @@
+# Ścieżki
+dart_csv: "data/dart/DArT_SNP.csv"
+genome_fasta: "data/ref/genome.fa"
+output_dir: "results"
+
+# Format pliku DArT
+dart_header_row: 5
+dart_data_start_row: 6
+dart_id_col: 1
+dart_seq_col: 2
+dart_snp_col: 11
+dart_genotype_start_col: 26
+
+# Parametry BLAST
+blast_evalue: "1e-10"
+blast_max_target_seqs: 1
+min_pident: 96.0
+min_aln_len: 68
+
+# Kolumny wyników BLAST
+blast_qseqid_col: 1
+blast_sseqid_col: 2
+blast_pident_col: 3
+blast_length_col: 4
+blast_sstart_col: 9
+blast_send_col: 10
+blast_bitscore_col: 12
+blast_strand_col: 13
+
+# Parametry sortowania i orientacji
+blast_sort_key1: "1,1"
+blast_sort_key2: "12,12gr"
+strand_plus: "+"
+strand_minus: "-"
+strand_na: "NA"
+
+# Format dart_info_oneline.tsv oraz tabel pośrednich
+oneline_id_col: 1
+oneline_snp_col: 2
+snp_split_regex: "[:>]"
+split_id_col: 1
+split_pos_col: 2
+split_ref_col: 3
+split_alt_col: 4
+snp_pos_col: 14
+snp_ref_col: 15
+snp_alt_col: 16
+core_header: 'CHROM\tPOS\tID\tREF\tALT\tSTRAND'
+
+# Kolumny w step1_core.tsv 
+core_ref_col: 4
+core_alt_col: 5
+core_strand_col: 6
+
+# Parametry VCF i walidacji 
+core_chrom_col: 1
+core_pos_col: 2
+core_id_col: 3
+geno_id_col: 1
+vcf_source: "DArT-BLAST-pipeline"
+vcf_qual: "."
+vcf_filter: "PASS"
+vcf_format: "GT"
+vcf_samples_start_col: 7
