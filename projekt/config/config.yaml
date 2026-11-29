@@ -12,7 +12,7 @@ dart_snp_col: 11
 dart_genotype_start_col: 26
 
 # Parametry BLAST
-blast_evalue: "1e-10"
+blast_evalue: 1e-10
 blast_max_target_seqs: 1
 min_pident: 96.0
 min_aln_len: 68
@@ -38,21 +38,18 @@ strand_na: "NA"
 oneline_id_col: 1
 oneline_snp_col: 2
 snp_split_regex: "[:>]"
-split_id_col: 1
-split_pos_col: 2
-split_ref_col: 3
-split_alt_col: 4
 snp_pos_col: 14
 snp_ref_col: 15
 snp_alt_col: 16
-core_header: 'CHROM\tPOS\tID\tREF\tALT\tSTRAND'
+core_header: "CHROM\tPOS\tID\tREF\tALT\tSTRAND"
 
-# Kolumny w step1_core.tsv 
+# Kolumny w step1_core.tsv
 core_ref_col: 4
 core_alt_col: 5
 core_strand_col: 6
 
-# Parametry VCF i walidacji 
+# Parametry VCF i walidacji
+core_base_col: 6
 core_chrom_col: 1
 core_pos_col: 2
 core_id_col: 3
