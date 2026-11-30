@@ -11,3 +11,8 @@ Thumbs.db
 # Wirtualne srodowiska i archiwa
 *.tar.gz
 *.zip
+
+projekt/data/
+projekt/results/
+projekt/.snakemake/
+.snakemake/

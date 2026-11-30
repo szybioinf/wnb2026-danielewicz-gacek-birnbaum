@@ -1,0 +1,9 @@
+name: blast-env
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - blast
+  - bcftools
+  - gawk

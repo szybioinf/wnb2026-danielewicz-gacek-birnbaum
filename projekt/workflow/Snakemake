@@ -1,0 +1,478 @@
+configfile: "config/config.yml"
+
+OUT = config["output_dir"]
+
+rule all:
+    input:
+        f"{OUT}/04_vcf/final.vcf",
+        f"{OUT}/04_vcf/final.vcf.gz",
+        f"{OUT}/04_vcf/final.vcf.gz.tbi",
+        f"{OUT}/05_report/walidacja.md"
+
+# --- Etap 1: ekstrakcja danych z pliku DArT ---
+
+rule extract_probes:
+    input:
+        csv = config["dart_csv"]
+    output:
+        f"{OUT}/01_extract/probes.fa"
+    params:
+        first = config["dart_data_start_row"]
+    shell:
+        """
+        awk -F',' 'NR>={params.first} && (NR-{params.first})%2==0 {{ print ">"$1; print $2 }}' \
+        {input.csv} > {output}
+        """
+
+rule extract_snp_info:
+    input:
+        csv = config["dart_csv"]
+    output:
+        f"{OUT}/01_extract/dart_info_oneline.tsv"
+    params:
+        first = config["dart_data_start_row"] + 1,
+        col = config["dart_snp_col"]
+    shell:
+        """
+        awk -F',' -v OFS='\\t' 'NR>={params.first} && (NR-{params.first})%2==0 {{ print $1, ${params.col} }}' \
+        {input.csv} > {output}
+        """
+
+# --- Etap 2: mapowanie BLAST ---
+
+rule makeblastdb:
+    input:
+        fasta = config["genome_fasta"]
+    output:
+        f"{OUT}/02_blast/db/genome.nsq"
+    params:
+        prefix = f"{OUT}/02_blast/db/genome"
+    conda:
+        "envs/blast.yaml"
+    log:
+        "logs/makeblastdb.log"
+    shell:
+        "makeblastdb -in {input.fasta} -dbtype nucl -out {params.prefix} > {log} 2>&1"
+
+rule blastn:
+    input:
+        query = f"{OUT}/01_extract/probes.fa",
+        db = f"{OUT}/02_blast/db/genome.nsq"
+    output:
+        f"{OUT}/02_blast/blast_raw.tsv"
+    params:
+        prefix = f"{OUT}/02_blast/db/genome",
+        evalue = config["blast_evalue"],
+        mts = config["blast_max_target_seqs"],
+        fields = "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore"
+    conda:
+        "envs/blast.yaml"
+    threads: 4
+    log:
+        "logs/blastn.log"
+    shell:
+        """
+        blastn -task blastn \
+        -db {params.prefix} \
+        -query {input.query} \
+        -out {output} \
+        -evalue {params.evalue} \
+        -max_target_seqs {params.mts} \
+        -num_threads {threads} \
+        -outfmt "6 {params.fields}" 2> {log}
+        """
+
+
+# --- Etap 3: Filtrowanie trafień, wybór najlepszego dopasowania, orientacja nici ---
+
+rule filtrowanie:
+    input:
+        raw = f"{OUT}/02_blast/blast_raw.tsv"
+    output:
+        f"{OUT}/02_blast/blast_filtered.tsv"
+    params:
+        pident = config["min_pident"],
+        minlen = config["min_aln_len"],
+        pident_col = config["blast_pident_col"],
+        len_col = config["blast_length_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '${params.pident_col} >= {params.pident} && ${params.len_col} >= {params.minlen}' {input.raw} > {output}
+        """
+
+rule dopasowanie:
+    input:
+        filtered = f"{OUT}/02_blast/blast_filtered.tsv"
+    output:
+        f"{OUT}/02_blast/blast_best.tsv"
+    params:
+        k1 = config["blast_sort_key1"],
+        k2 = config["blast_sort_key2"],
+        id_col = config["blast_qseqid_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        sort -k{params.k1} -k{params.k2} {input.filtered} | awk -F'\\t' '!widziane[${params.id_col}]++' > {output}
+        """
+
+rule orientacja:
+    input:
+        best = f"{OUT}/02_blast/blast_best.tsv"
+    output:
+        f"{OUT}/02_blast/dart_blast_filtered.tsv"
+    params:
+        sstart_col = config["blast_sstart_col"],
+        send_col = config["blast_send_col"],
+        plus = config["strand_plus"],
+        minus = config["strand_minus"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '{{ print $0, (${params.sstart_col} < ${params.send_col} ? "{params.plus}" : "{params.minus}") }}' {input.best} > {output}
+        """
+
+# --- Etap 4: Pozycja genomowa SNP ---
+
+rule rozbicie:
+    input:
+        oneline = f"{OUT}/01_extract/dart_info_oneline.tsv"
+    output:
+        f"{OUT}/03_variant/dart_info_split.tsv"
+    params:
+        id_col = config["oneline_id_col"],
+        snp_col = config["oneline_snp_col"],
+        sep_regex = config["snp_split_regex"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        {{
+        split(${params.snp_col}, a, "{params.sep_regex}")
+        print ${params.id_col}, a[1], a[2], a[3]
+        }}' {input.oneline} > {output}
+        """
+
+rule zlaczenie:
+    input:
+        split = f"{OUT}/03_variant/dart_info_split.tsv",
+        blast = f"{OUT}/02_blast/dart_blast_filtered.tsv"
+    output:
+        f"{OUT}/02_blast/dart_blast_with_snp.tsv"
+    params:
+        id_col = config["blast_qseqid_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        NR==FNR {{ info[$1] = $2 OFS $3 OFS $4; next }}
+        {{ print $0, (${params.id_col} in info ? info[${params.id_col}] : OFS OFS) }}
+        ' {input.split} {input.blast} > {output}
+        """
+
+rule pozycja:
+    input:
+        blast = f"{OUT}/02_blast/dart_blast_with_snp.tsv"
+    output:
+        f"{OUT}/02_blast/dart_blast_with_genomic_snp.tsv"
+    params:
+        sstart_col = config["blast_sstart_col"],
+        strand_col = config["blast_strand_col"],
+        snp_col = config["snp_pos_col"],
+        plus = config["strand_plus"],
+        minus = config["strand_minus"],
+        na = config["strand_na"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        {{
+        sstart = ${params.sstart_col}
+        strand = ${params.strand_col}
+        snp = ${params.snp_col}
+        if (strand == "{params.plus}") gpos = sstart + snp
+        else if (strand == "{params.minus}") gpos = sstart - snp
+        else gpos = "{params.na}"
+        print $0, gpos
+        }}' {input.blast} > {output}
+        """
+
+rule tabela:
+    input:
+        genomic = f"{OUT}/02_blast/dart_blast_with_genomic_snp.tsv"
+    output:
+        f"{OUT}/03_variant/step1_core.tsv"
+    params:
+        header = config["core_header"],
+        sseqid_col = config["blast_sseqid_col"],
+        qseqid_col = config["blast_qseqid_col"],
+        ref_col = config["snp_ref_col"],
+        alt_col = config["snp_alt_col"],
+        strand_col = config["blast_strand_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        BEGIN {{ print "{params.header}" }}
+        {{ print ${params.sseqid_col}, $NF, ${params.qseqid_col}, ${params.ref_col}, ${params.alt_col}, ${params.strand_col} }}
+        ' {input.genomic} > {output}
+        """
+
+# --- Etap 5: Korekta alleli dla nici minus ---
+
+rule rc_alleles:
+    input:
+        f"{OUT}/03_variant/step1_core.tsv"
+    output:
+        f"{OUT}/03_variant/step2_core_rc.tsv"
+    params:
+        minus = config["strand_minus"],
+        ref_col = config["core_ref_col"],
+        alt_col = config["core_alt_col"],
+        strand_col = config["core_strand_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        function comp(b) {{
+            if (b == "A") return "T"
+            if (b == "T") return "A"
+            if (b == "C") return "G"
+            if (b == "G") return "C"
+            return b
+        }}
+        NR == 1 {{ print; next }}
+        ${params.strand_col} == "{params.minus}" {{ ${params.ref_col} = comp(${params.ref_col}); ${params.alt_col} = comp(${params.alt_col}) }}
+        {{ print }}
+        ' {input} > {output}
+        """
+
+# --- Etap 6: Konwersja macierzy DArT na genotypy ---
+
+rule dart_genotypes:
+    input:
+        csv = config["dart_csv"]
+    output:
+        f"{OUT}/03_variant/dart_genotypes.tsv"
+    params:
+        header_row = config["dart_header_row"],
+        data_start = config["dart_data_start_row"],
+        id_col = config["dart_id_col"],
+        geno_start = config["dart_genotype_start_col"]
+    conda:
+        "envs/blast.yaml"
+    shell:
+        """
+        awk -F',' -v OFS='\\t' \
+            -v header_row={params.header_row} \
+            -v data_start={params.data_start} \
+            -v id_col={params.id_col} \
+            -v geno_start={params.geno_start} '
+        {{ gsub(/\\r/, "") }}
+        NR == header_row {{
+            printf "ID"
+            for (i = geno_start; i <= NF; i++) printf "%s%s", OFS, $i
+            printf "\\n"
+            next
+        }}
+        NR >= data_start && (NR - data_start) % 2 == 0 {{
+            id = $id_col
+            for (i = geno_start; i <= NF; i++) ref[i] = $i
+            next
+        }}
+        NR >= data_start && (NR - data_start) % 2 == 1 {{
+            printf "%s", id
+            for (i = geno_start; i <= NF; i++) {{
+                r = ref[i]; a = $i
+                if (r == "1" && a == "0") gt = "0/0"
+                else if (r == "0" && a == "1") gt = "1/1"
+                else if (r == "1" && a == "1") gt = "0/1"
+                else gt = "./."
+                printf "%s%s", OFS, gt
+            }}
+            printf "\\n"
+        }}
+        ' {input.csv} > {output}
+        """
+
+# --- Etap 7: Złączenie, sortowanie i zapis VCF ---
+
+rule zlaczenie_genotypow:
+    input:
+        geno = f"{OUT}/03_variant/dart_genotypes.tsv",
+        core = f"{OUT}/03_variant/step2_core_rc.tsv"
+    output:
+        f"{OUT}/03_variant/step3_with_genotypes.tsv"
+    params:
+        geno_id = config["geno_id_col"],
+        core_id = config["core_id_col"]
+    conda:
+        "envs/vcf.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        NR == FNR {{
+            if (FNR == 1) {{ h = $0; next }}
+            id = ${params.geno_id}; ${params.geno_id} = ""; sub(/^\\t/, "", $0); g[id] = $0; next
+        }}
+        FNR == 1 {{
+            tmp = h; sub(/^ID\\t?/, "", tmp)
+            print $0, tmp; next
+        }}
+        {{ print $0, (${params.core_id} in g ? g[${params.core_id}] : "") }}
+        ' {input.geno} {input.core} > {output}
+        """
+
+rule sortowanie_vcf:
+    input:
+        f"{OUT}/03_variant/step3_with_genotypes.tsv"
+    output:
+        f"{OUT}/03_variant/step3_sorted.tsv"
+    params:
+        chrom_col = config["core_chrom_col"],
+        pos_col = config["core_pos_col"]
+    conda:
+        "envs/vcf.yaml"
+    shell:
+        """
+        {{ head -n 1 {input}
+           tail -n +2 {input} | LC_ALL=C sort -t$'\\t' -k{params.chrom_col},{params.chrom_col} -k{params.pos_col},{params.pos_col}n
+        }} > {output}
+        """
+
+rule zapis_vcf:
+    input:
+        f"{OUT}/03_variant/step3_sorted.tsv"
+    output:
+        f"{OUT}/04_vcf/final.vcf"
+    params:
+        chrom_col = config["core_chrom_col"],
+        pos_col = config["core_pos_col"],
+        id_col = config["core_id_col"],
+        ref_col = config["core_ref_col"],
+        alt_col = config["core_alt_col"],
+        strand_col = config["core_strand_col"],
+        samples_start = config["vcf_samples_start_col"],
+        source = config["vcf_source"],
+        qual = config["vcf_qual"],
+        flt = config["vcf_filter"],
+        fmt = config["vcf_format"]
+    conda:
+        "envs/vcf.yaml"
+    shell:
+        """
+        awk -F'\\t' -v OFS='\\t' '
+        NR == 1 {{
+            print "##fileformat=VCFv4.2"
+            print "##source={params.source}"
+            print "##INFO=<ID=STRAND,Number=1,Type=String,Description=\\"Orientacja dopasowania BLAST\\">"
+            print "##FORMAT=<ID=GT,Number=1,Type=String,Description=\\"Genotype\\">"
+            printf "#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\tFORMAT"
+            for (i = {params.samples_start}; i <= NF; i++) printf "\\t%s", $i
+            printf "\\n"
+            next
+        }}
+        {{
+            printf "%s\\t%s\\t%s\\t%s\\t%s\\t{params.qual}\\t{params.flt}\\tSTRAND=%s\\t{params.fmt}",
+                ${params.chrom_col}, ${params.pos_col}, ${params.id_col}, ${params.ref_col}, ${params.alt_col}, ${params.strand_col}
+            for (i = {params.samples_start}; i <= NF; i++) printf "\\t%s", $i
+            printf "\\n"
+        }}
+        ' {input} > {output}
+        """
+
+# --- Etap 8: Walidacja wyniku i raport ---
+
+rule walidacja:
+    input:
+        probes = f"{OUT}/01_extract/probes.fa",
+        blast_raw = f"{OUT}/02_blast/blast_raw.tsv",
+        blast_filt = f"{OUT}/02_blast/blast_filtered.tsv",
+        blast_best = f"{OUT}/02_blast/blast_best.tsv",
+        core = f"{OUT}/03_variant/step2_core_rc.tsv",
+        vcf = f"{OUT}/04_vcf/final.vcf",
+        fasta = config["genome_fasta"]
+    output:
+        report = f"{OUT}/05_report/walidacja.md",
+        regiony = f"{OUT}/05_report/regiony.txt",
+        zasady = f"{OUT}/05_report/zasady.txt"
+    params:
+        blast_qseqid_col = config["blast_qseqid_col"],
+        base_col = config["core_base_col"],
+        chrom_col = config["core_chrom_col"],
+        pos_col = config["core_pos_col"],
+        id_col = config["core_id_col"],
+        ref_col = config["core_ref_col"],
+        alt_col = config["core_alt_col"],
+        strand_col = config["core_strand_col"],
+        plus = config["strand_plus"],
+        minus = config["strand_minus"]
+    conda:
+        "envs/vcf.yaml"
+    shell:
+        """
+        echo "# Walidacja i raport statystyczny potoku" > {output.report}
+
+        echo "## Liczby na poszczegolnych etapach" >> {output.report}
+        echo "Sondy wejsciowe: $(grep -c '^>' {input.probes})" >> {output.report}
+        echo "Sondy z trafieniem BLAST: $(awk -F'\\t' '!seen[${params.blast_qseqid_col}]++' {input.blast_raw} | wc -l)" >> {output.report}
+        echo "Trafienia po filtrze: $(wc -l < {input.blast_filt})" >> {output.report}
+        echo "Markery po wyborze najlepszego: $(wc -l < {input.blast_best})" >> {output.report}
+        echo "Orientacja plus: $(awk -F'\\t' 'NR>1 && ${params.strand_col}=="{params.plus}"' {input.core} | wc -l)" >> {output.report}
+        echo "Orientacja minus: $(awk -F'\\t' 'NR>1 && ${params.strand_col}=="{params.minus}"' {input.core} | wc -l)" >> {output.report}
+        echo "Warianty w VCF: $(grep -vc '^#' {input.vcf})" >> {output.report}
+
+        echo "## 15.1 Kontrole podstawowe" >> {output.report}
+        echo "Wiersze naglowkowe: $(grep -c '^##' {input.vcf})" >> {output.report}
+        echo "Liczba kolumn w wierszach danych: $(awk -F'\\t' '!/^#/ {{ print NF }}' {input.vcf} | sort -u)" >> {output.report}
+        echo "Powtorzone identyfikatory markerow: $(grep -v '^#' {input.vcf} | cut -f{params.id_col} | sort | uniq -d | wc -l)" >> {output.report}
+
+        echo "## 15.2 Kontrola narzedziem bcftools" >> {output.report}
+        bcftools view {input.vcf} > /dev/null && echo "Plik poprawny formalnie" >> {output.report}
+        bcftools stats {input.vcf} | head -30 >> {output.report}
+
+        echo "## 15.3 Kontrola spojnosci z genomem" >> {output.report}
+        samtools faidx {input.fasta}
+        awk -F'\\t' 'NR > 1 {{ print ${params.chrom_col}":"${params.pos_col}"-"${params.pos_col} }}' {input.core} > {output.regiony}
+        samtools faidx -r {output.regiony} {input.fasta} | grep -v '>' > {output.zasady}
+        paste <(tail -n +2 {input.core} | cut -f{params.chrom_col}-{params.alt_col}) {output.zasady} | awk -F'\\t' '
+        {{
+            g = toupper(${params.base_col})
+            r = toupper(${params.ref_col})
+            a = toupper(${params.alt_col})
+            if (g == r) eq_ref++
+            else if (g == a) eq_alt++
+            else poza++
+        }}
+        END {{
+            n = eq_ref + eq_alt + poza
+            print "genom = DArT REF:", eq_ref+0
+            print "genom = DArT ALT:", eq_alt+0
+            print "poza {{REF, ALT}}:", poza+0
+            printf "spojnych (REF lub ALT): %.1f%%\\n", 100*(eq_ref+eq_alt)/n
+        }}' >> {output.report}
+        """
+
+# --- Rozszerzenie 9: Kompresja VCF i indeksowanie ---
+
+rule kompresja_vcf:
+    input:
+        vcf = f"{OUT}/04_vcf/final.vcf"
+    output:
+        gz = f"{OUT}/04_vcf/final.vcf.gz",
+        tbi = f"{OUT}/04_vcf/final.vcf.gz.tbi"
+    conda:
+        "envs/vcf.yaml"
+    shell:
+        """
+        bcftools view -Oz -o {output.gz} {input.vcf}
+        bcftools index -t {output.gz}
+        """
